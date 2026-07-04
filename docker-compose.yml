@@ -1,0 +1,103 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: sender_service_postgres
+    environment:
+      POSTGRES_DB: ${POSTGRES__NAME}
+      POSTGRES_USER: ${POSTGRES__USER}
+      POSTGRES_PASSWORD: ${POSTGRES__PASSWORD}
+      PGDATA: /var/lib/postgresql/data/pgdata
+    ports:
+      - "${POSTGRES__PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U ${POSTGRES__USER} -d ${POSTGRES__NAME}" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - app-network
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    container_name: sender_service_redis
+    command: redis-server --appendonly yes --requirepass ${REDIS__PASSWORD:-}
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: [ "CMD", "redis-cli", "-a", "${REDIS__PASSWORD:-}", "ping" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - app-network
+    restart: unless-stopped
+
+  migrations:
+    build: .
+    container_name: sender_service_migrations
+    env_file: .env
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: alembic upgrade head
+    networks:
+      - app-network
+
+  celery:
+    build: .
+    container_name: sender_service_celery
+    env_file: .env
+    command: celery -A src.worker.celery_app:celery_app worker --loglevel=info
+    depends_on:
+      redis:
+        condition: service_healthy
+      migrations:
+        condition: service_completed_successfully
+    networks:
+      - app-network
+    restart: unless-stopped
+
+  maildev:
+    image: maildev/maildev:latest
+    container_name: sender_service_maildev
+    ports:
+      - "${EMAILING__WEB_PORT:-1080}:1080"
+      - "${EMAILING__SMTP_PORT:-1025}:1025"
+    environment:
+      MAILDEV_SMTP_PORT: ${EMAILING__SMTP_PORT:-1025}
+      MAILDEV_WEB_PORT: ${EMAILING__WEB_PORT:-1080}
+      MAILDEV_INCOMING_USER: ${EMAILING__SMTP_USER}
+      MAILDEV_INCOMING_PASS: ${EMAILING__SMTP_PASSWORD}
+    networks:
+      - app-network
+    restart: always
+
+  api:
+    build: .
+    container_name: sender_service_app
+    env_file:
+      - .env
+    depends_on:
+      maildev:
+        condition: service_started
+      celery:
+        condition: service_started
+    ports:
+      - "8000:8000"
+    command: uvicorn src.main:app --host 0.0.0.0
+    networks:
+      - app-network
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  redis_data:
+
+networks:
+  app-network:
+    driver: bridge
